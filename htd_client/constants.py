@@ -69,6 +69,20 @@ class HtdConstants:
     # the device is flakey, let's retry a bunch of times
     DEFAULT_RETRY_ATTEMPTS = 3
 
+    # some USB-serial adapters (e.g. Prolific) toggle DTR on port open, which can
+    # cause the gateway to reset. give it a moment to settle after every serial
+    # port open before the first write (model probe and persistent connection).
+    SERIAL_SETTLE_DELAY = 1.5
+
+    # a slow USB-serial adapter can split a reply across many small reads and
+    # a resetting gateway can delay it; keep reading until the response matches,
+    # the line goes quiet, or this overall deadline expires
+    RESPONSE_TIMEOUT = 3.0
+
+    # once some data has arrived, how long the line must stay quiet before we
+    # consider the response complete
+    RESPONSE_QUIET_WINDOW = 0.3
+
     # the port of the device, default is 10006
     DEFAULT_PORT = 10006
 
@@ -82,14 +96,26 @@ class HtdConstants:
 
     VOLUME_OFFSET = MAX_RAW_VOLUME - MAX_VOLUME
 
-    MIN_BASS = -10
-    MAX_BASS = 10
+    # Lync Constants
+    LYNC_MIN_BASS = -10
+    LYNC_MAX_BASS = 10
+    LYNC_MIN_TREBLE = -10
+    LYNC_MAX_TREBLE = 10
+    LYNC_MIN_BALANCE = -18
+    LYNC_MAX_BALANCE = 18
 
-    MIN_TREBLE = -10
-    MAX_TREBLE = 10
+    # MCA Constants
+    # Raw values exposed to the user (-12 to 12)
+    MCA_MIN_BASS = -12
+    MCA_MAX_BASS = 12
+    MCA_MIN_TREBLE = -12
+    MCA_MAX_TREBLE = 12
+    MCA_MIN_BALANCE = -12
+    MCA_MAX_BALANCE = 12
 
-    MIN_BALANCE = -18
-    MAX_BALANCE = 18
+    # Step size exposed to user
+    MCA_BASS_TREBLE_STEP = 4
+    MCA_BALANCE_STEP = 6
 
     # each message we get is chunked at 14 bytes
     MESSAGE_CHUNK_SIZE = 14
@@ -105,7 +131,7 @@ class HtdConstants:
     # indexes of each state toggle
     POWER_STATE_TOGGLE_INDEX = 0
     MUTE_STATE_TOGGLE_INDEX = 1
-    MODE_STATE_TOGGLE_INDEX = 2
+    DND_STATE_TOGGLE_INDEX = 2
 
     # the byte index for where to locate the corresponding setting
     SOURCE_ZONE_DATA_INDEX = 4
@@ -134,6 +160,7 @@ class HtdCommonCommands:
     MP3_ARTIST_NAME_RECEIVE_COMMAND = 0x12
     MP3_ON_RECEIVE_COMMAND = 0x13
     MP3_OFF_RECEIVE_COMMAND = 0x14
+    QUERY_ID_CODE_RECEIVE_COMMAND = 0x08
     ERROR_RECEIVE_COMMAND = 0x1b
 
     EXPECTED_MESSAGE_LENGTH_MAP = {
@@ -150,6 +177,7 @@ class HtdCommonCommands:
         MP3_ON_RECEIVE_COMMAND: 1,
         MP3_OFF_RECEIVE_COMMAND: 17,
         ERROR_RECEIVE_COMMAND: 9,
+        QUERY_ID_CODE_RECEIVE_COMMAND: 1,
     }
 
 class HtdMcaConstants:
@@ -171,8 +199,10 @@ class HtdLyncCommands:
     BALANCE_SETTING_CONTROL_COMMAND_CODE = 0x16
     TREBLE_SETTING_CONTROL_COMMAND_CODE = 0x17
     BASS_SETTING_CONTROL_COMMAND_CODE = 0x18
+    SET_ECHO_COMMAND_CODE = 0x19
     SET_AUDIO_TO_DEFAULT_COMMAND_CODE = 0x1c
     SET_NAME_TO_DEFAULT_COMMAND_CODE = 0x1e
+    QUERY_ID_CODE = 0x08
 
     MP3_FAST_FORWARD_COMMAND_CODE = 0x0a
     MP3_PLAY_PAUSE_COMMAND_CODE = 0x0b
@@ -214,6 +244,9 @@ class HtdLyncConstants:
 
     BASS_COMMAND_OFFSET = 0x80
     TREBLE_COMMAND_OFFSET = 0x80
+    
+    STATUS_REFRESH_CODE = 0x1F
+
 
 
 class HtdMcaCommands:
