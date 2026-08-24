@@ -23,6 +23,7 @@ from serial_asyncio import create_serial_connection
 
 import htd_client
 from .constants import HtdConstants, HtdDeviceKind, ONE_SECOND, HtdModelInfo, HtdCommonCommands
+from .exceptions import HtdConnectionError
 from .models import ZoneDetail
 
 _LOGGER = logging.getLogger(__name__)
@@ -49,6 +50,8 @@ class BaseClient(asyncio.Protocol):
     _heartbeat_task: asyncio.Task = None
     _buffer: bytearray | None = None
     _zone_data: Dict[int, ZoneDetail] = None
+    _source_names: Dict[int, str] = None
+    _zone_names: Dict[int, str] = None
     _zones_loaded: int = 0
     _connected: bool = False
     _ready: bool = False
@@ -95,7 +98,8 @@ class BaseClient(asyncio.Protocol):
         self._buffer = bytearray()
         self._zone_data = {}
         self._zones_loaded = 0
-        self._zone_data = {}
+        self._source_names = {}
+        self._zone_names = {}
         self._connection = None
         self._disconnected = False
 
@@ -118,17 +122,46 @@ class BaseClient(asyncio.Protocol):
         else:
             raise ValueError("No address provided")
 
+    async def async_start(self) -> None:
+        """
+        Connect if the device is reachable, and otherwise keep trying in the background.
+
+        Unlike `async_connect`, this never raises. It is meant for a long-lived consumer
+        that wants to come up whether or not the device is currently powered on.
+        """
+        self._disconnected = False
+
+        try:
+            await self.async_connect()
+        except Exception as e:
+            _LOGGER.warning(
+                "Initial connection to the HTD device failed (%s); retrying in the background",
+                e,
+            )
+            self._ensure_reconnect_task()
+
     def connection_made(self, transport: Transport):
         _LOGGER.debug("connected")
         self._connected = True
         self._connection = transport
         self._reconnect_delay = 1.0
         self._heartbeat_task = asyncio.create_task(self._heartbeat())
+        self._loop.create_task(self._broadcast(None))
 
 
     async def _heartbeat(self):
+        # opening a serial port can toggle DTR and reset the gateway; wait for
+        # it to come back or the first refresh command is lost
+        if self._serial_address is not None:
+            await asyncio.sleep(HtdConstants.SERIAL_SETTLE_DELAY)
+
         while self._connected:
-            await self.refresh()
+            try:
+                await self.refresh()
+            except HtdConnectionError:
+                # the link dropped between the loop check and the write; connection_lost
+                # already owns the reconnect, so exit rather than raising out of a bare task
+                return
             await asyncio.sleep(60)
 
 
@@ -168,25 +201,44 @@ class BaseClient(asyncio.Protocol):
             self._heartbeat_task.cancel()
 
         if not self._disconnected:
-            if self._reconnect_task is None or self._reconnect_task.done():
-                self._reconnect_task = asyncio.create_task(self._async_reconnect())
+            self._ensure_reconnect_task()
+
+        self._loop.create_task(self._broadcast(None))
+
+    def _ensure_reconnect_task(self):
+        """Start the backoff loop unless one is already running.
+
+        A single task handle owns the whole loop. The previous implementation re-scheduled
+        itself by reassigning this handle from inside its own running task, which left a
+        window where `connection_lost` saw a stale not-done handle and started a second loop.
+        """
+        if self._reconnect_task is None or self._reconnect_task.done():
+            self._reconnect_task = asyncio.create_task(self._async_reconnect())
 
     async def _async_reconnect(self):
-        """Reconnect with exponential backoff."""
-        _LOGGER.info(f"Attempting to reconnect in {self._reconnect_delay} seconds...")
-        await asyncio.sleep(self._reconnect_delay)
-        
-        try:
-            await self.async_connect()
-            # Delay is reset in connection_made upon success
-        except Exception as e:
-            _LOGGER.error(f"Reconnection attempt failed: {e}")
-            self._reconnect_delay = min(self._reconnect_delay * 2, self._max_reconnect_delay)
-            self._reconnect_task = asyncio.create_task(self._async_reconnect())
+        """Reconnect with exponential backoff until connected or torn down."""
+        while not self._disconnected and not self._connected:
+            _LOGGER.info(f"Attempting to reconnect in {self._reconnect_delay} seconds...")
+            await asyncio.sleep(self._reconnect_delay)
+
+            if self._disconnected:
+                return
+
+            try:
+                await self.async_connect()
+                # Delay is reset in connection_made upon success
+                return
+            except Exception as e:
+                _LOGGER.error(f"Reconnection attempt failed: {e}")
+                self._reconnect_delay = min(self._reconnect_delay * 2, self._max_reconnect_delay)
 
 
     async def async_wait_until_ready(self):
-        pass
+        start_time = time.time()
+        while not self._ready:
+            if time.time() - start_time > self._socket_timeout_sec:
+                raise Exception("Timed out waiting for device to be ready")
+            await asyncio.sleep(0.1)
 
     def has_zone_data(self, zone: int):
         return zone in self._zone_data
@@ -194,7 +246,13 @@ class BaseClient(asyncio.Protocol):
 
     def disconnect(self):
         self._disconnected = True
-        self._connection.close()
+
+        if self._reconnect_task is not None:
+            self._reconnect_task.cancel()
+            self._reconnect_task = None
+
+        if self._connection is not None:
+            self._connection.close()
 
 
     def _process_next_command(self, data: bytes):
@@ -280,11 +338,17 @@ class BaseClient(asyncio.Protocol):
         else:
             _LOGGER.info("Bad checksum %02x != %02x", frame_sum_checksum, checksum)
 
+            # the checksum mismatch means this frame's declared length can't
+            # be trusted (zone/command may be a coincidental match on
+            # misaligned or corrupted bytes), so don't skip the full
+            # presumed frame or a genuinely desynced buffer never recovers.
+            # Resync minimally, same as the unknown-command path above.
+            return None, start_message_index + HtdConstants.MESSAGE_HEADER_LENGTH
+
         return zone, chunk_length
 
     def _parse_command(self, zone, cmd, data):
         if cmd == HtdCommonCommands.KEYPAD_EXISTS_RECEIVE_COMMAND:
-            print(f"DEBUG: inside _parse_command _zone_data id: {id(self._zone_data)}")
             # if len(self._zone_data) == 0:
             # this is zone 0 with all zone data
             # second byte is zone 1 - 8
@@ -330,14 +394,17 @@ class BaseClient(asyncio.Protocol):
             # remove the extra null bytes
 
         elif cmd == HtdCommonCommands.ZONE_NAME_RECEIVE_COMMAND:
-            name = str(data[0:11].decode().rstrip('\0')).lower()
-            self._zone_data[zone].name = name
+            name = str(data[0:11].decode(errors="ignore").rstrip('\0')).lower()
+            self._zone_names[zone] = name
+            if self.has_zone_data(zone):
+                self._zone_data[zone].name = name
 
-        elif cmd == HtdCommonCommands.SOURCE_NAME_RECEIVE_COMMAND:
-            source = data[11]
-            name = str(data[0:10].decode().rstrip('\0')).lower()
-            # self.zone_info[zone]['source_list'][source] = name
-            # self.source_info[zone][name] = source
+        elif cmd == HtdCommonCommands.SOURCE_NAME_RECEIVE_COMMAND or cmd == HtdCommonCommands.ZONE_SOURCE_NAME_RECEIVE_COMMAND_LYNC:
+            source = data[11] + 1
+            name = str(data[0:10].decode(errors="ignore").rstrip('\0')).lower()
+            self._source_names[source] = name
+            if self.has_zone_data(zone):
+                self._zone_data[zone].source_name = name
         #
         # elif cmd == HtdCommonCommands.MP3_ON_RECEIVE_COMMAND:
         #     self.mp3_status['state'] = 'on'
@@ -389,7 +456,7 @@ class BaseClient(asyncio.Protocol):
             HtdConstants.POWER_STATE_TOGGLE_INDEX
         )
         zone.mute = htd_client.utils.is_bit_on(state_toggles, HtdConstants.MUTE_STATE_TOGGLE_INDEX)
-        zone.mode = htd_client.utils.is_bit_on(state_toggles, HtdConstants.MODE_STATE_TOGGLE_INDEX)
+        zone.dnd = htd_client.utils.is_bit_on(state_toggles, HtdConstants.DND_STATE_TOGGLE_INDEX)
 
         zone.source = zone_data[HtdConstants.SOURCE_ZONE_DATA_INDEX] + HtdConstants.SOURCE_QUERY_OFFSET
         zone.volume = volume
@@ -471,6 +538,8 @@ class BaseClient(asyncio.Protocol):
         data_code: int,
         extra_data: bytearray = None
     ):
+        if self._connection is None or not self._connected:
+            raise HtdConnectionError("not connected")
 
         cmd = htd_client.utils.build_command(zone, command, data_code, extra_data)
 
@@ -496,6 +565,32 @@ class BaseClient(asyncio.Protocol):
             int: the number of sources available
         """
         return self._model_info['sources']
+
+    def get_source_name(self, source: int) -> str:
+        """Get the name of a source if it has been fetched."""
+        return self._source_names.get(source, f"Source {source}")
+
+    def get_zone_name(self, zone: int) -> str | None:
+        """Get the cached zone name, or None if not yet queried."""
+        return self._zone_names.get(zone)
+
+    def get_source_names(self) -> Dict[int, str]:
+        """
+        Get every source name the controller has actually reported.
+
+        Unlike `get_source_name`, this never invents a placeholder, so the result is safe
+        to persist across restarts.
+        """
+        return dict(self._source_names or {})
+
+    def get_zone_names(self) -> Dict[int, str]:
+        """
+        Get every zone name the controller has actually reported.
+
+        Unlike `get_zone_name`, this never invents a placeholder, so the result is safe
+        to persist across restarts.
+        """
+        return dict(self._zone_names or {})
 
     def get_zone(self, zone: int):
         """
@@ -569,6 +664,10 @@ class BaseClient(asyncio.Protocol):
     @abstractmethod
     async def async_power_off(self, zone: int):
         pass
+    
+    @abstractmethod
+    async def async_set_bass(self, zone: int, bass: int):
+        pass
 
     @abstractmethod
     async def async_bass_up(self, zone: int):
@@ -576,6 +675,10 @@ class BaseClient(asyncio.Protocol):
 
     @abstractmethod
     async def async_bass_down(self, zone: int):
+        pass
+
+    @abstractmethod
+    async def async_set_treble(self, zone: int, treble: int):
         pass
 
     @abstractmethod
@@ -592,4 +695,40 @@ class BaseClient(asyncio.Protocol):
 
     @abstractmethod
     async def async_balance_right(self, zone: int):
+        pass
+
+    @abstractmethod
+    async def async_set_balance(self, zone: int, balance: int):
+        pass
+
+    @abstractmethod
+    async def async_set_dnd(self, zone: int, dnd: bool):
+        pass
+
+    @abstractmethod
+    async def async_set_echo(self, echo: bool):
+        pass
+
+    @abstractmethod
+    async def async_query_id(self):
+        pass
+
+    @abstractmethod
+    async def async_query_all_zone_status(self):
+        pass
+
+    @abstractmethod
+    async def async_query_zone_name(self, zone: int):
+        pass
+
+    @abstractmethod
+    async def async_query_source_name(self, source: int):
+        pass
+
+    @abstractmethod
+    async def async_set_zone_name(self, zone: int, name: str):
+        pass
+
+    @abstractmethod
+    async def async_set_source_name(self, source: int, name: str):
         pass
